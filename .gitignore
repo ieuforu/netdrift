@@ -1,0 +1,7 @@
+node_modules/
+web/dist/
+server/internal/web/dist/*
+!server/internal/web/dist/.gitkeep
+netdrift
+*.wasm.map
+.DS_Store

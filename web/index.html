@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>netdrift — 3D Multiplayer Netcode Playground (Go · Zig WASM · Three.js)</title>
+    <meta
+      name="description"
+      content="Interactive 3D multiplayer netcode playground powered by a 60Hz Go binary authoritative server, an 8.4 KB freestanding Zig WASM physics kernel, and Three.js."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://netdrift.selena.ink/" />
+    <meta property="og:title" content="netdrift — 3D Multiplayer Netcode Playground" />
+    <meta
+      property="og:description"
+      content="Playable 120fps 3D multiplayer arena with real-time latency, jitter & packet loss injection. 7 MB Go 60Hz binary server + 8.4 KB Zig WASM physics + Three.js."
+    />
+    <meta property="og:image" content="https://netdrift.selena.ink/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="netdrift — 3D Multiplayer Netcode Playground" />
+    <meta
+      name="twitter:description"
+      content="Inject 160ms RTT & 15% packet loss live and watch Client Prediction (8.4 KB Zig WASM), Server Reconciliation, and Entity Interpolation in 3D."
+    />
+    <meta name="twitter:image" content="https://netdrift.selena.ink/og.png" />
+    <meta name="theme-color" content="#050810" />
+  </head>
+  <body>
+    <canvas id="arena-canvas" aria-label="3D multiplayer netcode arena"></canvas>
+
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <span class="brand-title">NETDRIFT</span>
+        <span class="conn-pill" id="conn-pill" data-state="connecting">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span id="conn-text">CONNECTING</span>
+        </span>
+        <span class="room-copy">
+          <span id="room-link" class="visually-hidden"></span>
+          <button
+            type="button"
+            id="copy-room-btn"
+            class="copy-button"
+            command="--copy"
+            commandfor="room-link"
+            aria-label="Copy room invite link"
+          >
+            <span id="room-label">ROOM: lobby</span>
+            <span class="copy-glyph" aria-hidden="true">⧉</span>
+          </button>
+          <span class="copy-tip" role="status"></span>
+        </span>
+      </div>
+
+      <div class="hud-stats">
+        <div class="stat-chip">
+          <span class="stat-k">SCORE</span>
+          <strong class="stat-v" id="hud-score">0</strong>
+        </div>
+        <div class="stat-chip">
+          <span class="stat-k">HULL</span>
+          <span class="hp-pips" id="hud-hp" aria-label="Hull integrity">
+            <i></i><i></i><i></i>
+          </span>
+        </div>
+        <div class="stat-chip">
+          <span class="stat-k">PEERS</span>
+          <strong class="stat-v" id="hud-peers">1</strong>
+        </div>
+      </div>
+    </header>
+
+    <aside class="lab-panel" id="lab-panel" aria-label="Netcode Lab controls">
+      <div class="lab-head">
+        <div class="lab-head-left">
+          <span class="lab-eyebrow">NETCODE LAB</span>
+          <span class="lab-sub" id="wasm-badge">WASM 8.4 KB</span>
+        </div>
+        <button type="button" class="collapse-btn" id="collapse-btn" aria-expanded="true" aria-controls="lab-body">
+          HIDE
+        </button>
+      </div>
+
+      <div class="lab-body" id="lab-body">
+        <div class="preset-row" role="group" aria-label="Network presets">
+          <button type="button" class="preset-btn is-active" data-preset="lan">LAN 0ms</button>
+          <button type="button" class="preset-btn" data-preset="fiber">Fiber 45ms</button>
+          <button type="button" class="preset-btn" data-preset="ocean">Ocean 160ms</button>
+          <button type="button" class="preset-btn" data-preset="wifi">Bad WiFi</button>
+        </div>
+
+        <div class="control-group">
+          <div class="slider-row">
+            <label for="slider-latency">RTT Latency</label>
+            <output id="val-latency" for="slider-latency">0 ms</output>
+          </div>
+          <input id="slider-latency" type="range" min="0" max="350" step="5" value="0" aria-valuetext="0 milliseconds" />
+
+          <div class="slider-row">
+            <label for="slider-jitter">Jitter</label>
+            <output id="val-jitter" for="slider-jitter">0 ms</output>
+          </div>
+          <input id="slider-jitter" type="range" min="0" max="100" step="5" value="0" aria-valuetext="0 milliseconds" />
+
+          <div class="slider-row">
+            <label for="slider-loss">Packet Loss</label>
+            <output id="val-loss" for="slider-loss">0 %</output>
+          </div>
+          <input id="slider-loss" type="range" min="0" max="30" step="1" value="0" aria-valuetext="0 percent" />
+
+          <div class="slider-row">
+            <label for="slider-bots">AI Bots</label>
+            <output id="val-bots" for="slider-bots">3</output>
+          </div>
+          <input id="slider-bots" type="range" min="0" max="6" step="1" value="3" aria-valuetext="3 bots" />
+        </div>
+
+        <div class="tick-row">
+          <span class="tick-label">Snapshot Rate</span>
+          <div class="tick-pills" role="group" aria-label="Server snapshot rate">
+            <button type="button" class="tick-btn" data-hz="10">10Hz</button>
+            <button type="button" class="tick-btn" data-hz="20">20Hz</button>
+            <button type="button" class="tick-btn" data-hz="30">30Hz</button>
+            <button type="button" class="tick-btn is-active" data-hz="60">60Hz</button>
+          </div>
+        </div>
+
+        <div class="toggle-grid">
+          <label class="toggle-item">
+            <span>Client Prediction <small>(Zig WASM)</small></span>
+            <input id="tog-prediction" type="checkbox" checked />
+          </label>
+          <label class="toggle-item">
+            <span>Server Reconciliation</span>
+            <input id="tog-reconcile" type="checkbox" checked />
+          </label>
+          <label class="toggle-item">
+            <span>Entity Interpolation</span>
+            <input id="tog-interp" type="checkbox" checked />
+          </label>
+          <label class="toggle-item">
+            <span>Lag Compensation</span>
+            <input id="tog-lagcomp" type="checkbox" checked />
+          </label>
+          <label class="toggle-item">
+            <span>Server Truth Ghost</span>
+            <input id="tog-ghost" type="checkbox" checked />
+          </label>
+        </div>
+
+        <div class="telemetry-box">
+          <div class="telemetry-grid">
+            <div><span>FPS</span><strong id="t-fps">--</strong></div>
+            <div><span>LIVE RTT</span><strong id="t-rtt">0 ms</strong></div>
+            <div><span>DRIFT</span><strong id="t-drift">0.00 m</strong></div>
+            <div><span>DRAW CALLS</span><strong id="t-draws">--</strong></div>
+            <div><span>GO TICK</span><strong id="t-server-us">0 µs</strong></div>
+            <div><span>REPLAY</span><strong id="t-replay">0t</strong></div>
+            <div><span>PKT SIZE</span><strong id="t-pkt">0 B</strong></div>
+            <div><span>NET I/O</span><strong id="t-bw">0 KB/s</strong></div>
+          </div>
+          <canvas id="sparkline" width="268" height="44" aria-label="Live drift and RTT graph"></canvas>
+          <div class="spark-legend">
+            <span><i class="dot-pink"></i> Drift (m)</span>
+            <span><i class="dot-cyan"></i> RTT (ms)</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="respawn-banner" id="respawn-banner" role="status" aria-live="polite">
+      HULL BREACHED · RESPAWNING
+    </div>
+
+    <footer class="controls-bar">
+      <div class="key-hints">
+        <span><kbd>WASD</kbd> Drift</span>
+        <span><kbd>SHIFT</kbd> Boost</span>
+        <span><kbd>CLICK</kbd> / <kbd>SPACE</kbd> Pulse</span>
+      </div>
+      <div class="legend-hints">
+        <span><i class="dot-cyan"></i> Predicted (WASM)</span>
+        <span><i class="dot-amber"></i> Server Truth Ghost</span>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
