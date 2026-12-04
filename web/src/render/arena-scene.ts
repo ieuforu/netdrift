@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import type { GhostState, RenderCraft } from '../net/netcode'
-import type { PulseState } from '../net/protocol'
+import { ENTITY_FLAG_HIT_CONFIRM, ENTITY_FLAG_SHIELDED, type PulseState } from '../net/protocol'
 
 const PALETTE = [
   0x00f0ff, // electric cyan (local primary)
@@ -133,6 +133,9 @@ export class ArenaScene {
   private readonly floorMat: THREE.ShaderMaterial
   private readonly craftMesh: THREE.InstancedMesh
   private readonly craftCoreMesh: THREE.InstancedMesh
+  private readonly hpBgMesh: THREE.InstancedMesh
+  private readonly hpFillMesh: THREE.InstancedMesh
+  private readonly auraRingMesh: THREE.InstancedMesh
   private readonly pulseMesh: THREE.InstancedMesh
   private readonly sparkMesh: THREE.InstancedMesh
   private readonly ringMesh: THREE.InstancedMesh
@@ -141,6 +144,7 @@ export class ArenaScene {
   private readonly driftLine: THREE.Line
   private readonly driftPos: Float32Array
   private readonly reticle: THREE.Mesh
+  private readonly reticleMat: THREE.MeshBasicMaterial
 
   private readonly sparks: Spark[] = []
   private readonly rings: ShockRing[] = []
@@ -271,6 +275,39 @@ export class ArenaScene {
     this.craftCoreMesh.count = 0
     this.scene.add(this.craftCoreMesh)
 
+    // 4b. Floating 3D HP Bars above every craft + Human/Shield Aura Rings (3 draw calls total)
+    const hpBgGeo = new THREE.PlaneGeometry(1.7, 0.2)
+    hpBgGeo.rotateX(-Math.PI / 4)
+    const hpBgMat = new THREE.MeshBasicMaterial({
+      color: 0x091322,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+    })
+    this.hpBgMesh = new THREE.InstancedMesh(hpBgGeo, hpBgMat, MAX_CRAFTS)
+    this.hpBgMesh.count = 0
+
+    const hpFillGeo = new THREE.PlaneGeometry(1.58, 0.12)
+    hpFillGeo.rotateX(-Math.PI / 4)
+    const hpFillMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+    })
+    this.hpFillMesh = new THREE.InstancedMesh(hpFillGeo, hpFillMat, MAX_CRAFTS)
+    this.hpFillMesh.count = 0
+
+    const auraGeo = new THREE.RingGeometry(1.18, 1.32, 28)
+    auraGeo.rotateX(-Math.PI / 2)
+    const auraMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.72,
+    })
+    this.auraRingMesh = new THREE.InstancedMesh(auraGeo, auraMat, MAX_CRAFTS * 2)
+    this.auraRingMesh.count = 0
+    this.scene.add(this.hpBgMesh, this.hpFillMesh, this.auraRingMesh)
+
     // 5. Server Truth Ghost Wireframe + Ground Ring + Drift Tether Line
     this.ghostGroup = new THREE.Group()
     const ghostWire = new THREE.Mesh(
@@ -361,18 +398,16 @@ export class ArenaScene {
       })
     }
 
-    // 9. Ground Aim Reticle
+    // 9. Ground Aim Reticle (flashes bright pink/expanded on confirmed hits!)
     const retGeo = new THREE.RingGeometry(0.45, 0.58, 24)
     retGeo.rotateX(-Math.PI / 2)
-    this.reticle = new THREE.Mesh(
-      retGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0x00f0ff,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.75,
-      }),
-    )
+    this.reticleMat = new THREE.MeshBasicMaterial({
+      color: 0x00f0ff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.78,
+    })
+    this.reticle = new THREE.Mesh(retGeo, this.reticleMat)
     this.reticle.position.y = 0.06
     this.scene.add(this.reticle)
   }
@@ -445,6 +480,7 @@ export class ArenaScene {
 
     let localCraft: RenderCraft | null = null
     const craftCount = Math.min(crafts.length, MAX_CRAFTS)
+    let auraCount = 0
     this.curCraftIds.clear()
 
     for (let i = 0; i < craftCount; i++) {
@@ -456,6 +492,7 @@ export class ArenaScene {
       this.prevCraftPos.set(c.id, { x: c.x, z: c.z, colorHex })
       const hitFlash = (c.flags & 4) !== 0
       const boosting = (c.flags & 2) !== 0
+      const shielded = (c.flags & ENTITY_FLAG_SHIELDED) !== 0
 
       // Dynamic banking roll based on perpendicular drift velocity
       const rightX = Math.cos(c.yaw)
@@ -471,6 +508,44 @@ export class ArenaScene {
       this.dummy.updateMatrix()
       this.craftMesh.setMatrixAt(i, this.dummy.matrix)
       this.craftMesh.setColorAt(i, hitFlash ? this.hitColor : this.tmpColor.setHex(colorHex))
+
+      // Floating HP bar above every ship
+      const maxHp = c.isBot ? 3 : 5
+      const hpRatio = Math.max(0.02, Math.min(1, c.hp / maxHp))
+      this.dummy.position.set(c.x, 1.48, c.z - 0.72)
+      this.dummy.rotation.set(0, 0, 0)
+      this.dummy.scale.set(1, 1, 1)
+      this.dummy.updateMatrix()
+      this.hpBgMesh.setMatrixAt(i, this.dummy.matrix)
+
+      const fillWidthOffset = (1 - hpRatio) * -0.79
+      this.dummy.position.set(c.x + fillWidthOffset, 1.5, c.z - 0.71)
+      this.dummy.scale.set(hpRatio, 1, 1)
+      this.dummy.updateMatrix()
+      this.hpFillMesh.setMatrixAt(i, this.dummy.matrix)
+      const hpHex = hpRatio > 0.55 ? (c.isBot ? 0x00ff9d : 0x00f0ff) : hpRatio > 0.28 ? 0xffaa00 : 0xff3b8d
+      this.hpFillMesh.setColorAt(i, this.tmpColor.setHex(hpHex))
+
+      // Distinct ground aura ring for human players + pulsing shield ring during spawn protection
+      if (!c.isBot && auraCount < MAX_CRAFTS * 2) {
+        this.dummy.position.set(c.x, 0.07, c.z)
+        this.dummy.rotation.set(0, 0, 0)
+        this.dummy.scale.set(0.92, 1, 0.92)
+        this.dummy.updateMatrix()
+        this.auraRingMesh.setMatrixAt(auraCount, this.dummy.matrix)
+        this.auraRingMesh.setColorAt(auraCount, this.tmpColor.setHex(c.isLocal ? 0x00f0ff : 0xff2e93))
+        auraCount++
+      }
+      if (shielded && auraCount < MAX_CRAFTS * 2) {
+        const pulse = 1.15 + Math.sin(elapsedSec * 16) * 0.1
+        this.dummy.position.set(c.x, 0.35, c.z)
+        this.dummy.rotation.set(0, 0, 0)
+        this.dummy.scale.set(pulse, 1, pulse)
+        this.dummy.updateMatrix()
+        this.auraRingMesh.setMatrixAt(auraCount, this.dummy.matrix)
+        this.auraRingMesh.setColorAt(auraCount, this.hitColor)
+        auraCount++
+      }
 
       // Glowing thruster core behind craft
       const backX = c.x - Math.sin(c.yaw) * 0.78
@@ -507,10 +582,24 @@ export class ArenaScene {
 
     this.craftMesh.count = craftCount
     this.craftCoreMesh.count = craftCount
+    this.hpBgMesh.count = craftCount
+    this.hpFillMesh.count = craftCount
+    this.auraRingMesh.count = auraCount
     this.craftMesh.instanceMatrix.needsUpdate = true
     this.craftCoreMesh.instanceMatrix.needsUpdate = true
+    this.hpBgMesh.instanceMatrix.needsUpdate = true
+    this.hpFillMesh.instanceMatrix.needsUpdate = true
+    this.auraRingMesh.instanceMatrix.needsUpdate = true
     if (this.craftMesh.instanceColor) this.craftMesh.instanceColor.needsUpdate = true
     if (this.craftCoreMesh.instanceColor) this.craftCoreMesh.instanceColor.needsUpdate = true
+    if (this.hpFillMesh.instanceColor) this.hpFillMesh.instanceColor.needsUpdate = true
+    if (this.auraRingMesh.instanceColor) this.auraRingMesh.instanceColor.needsUpdate = true
+
+    // Reticle hitmarker flash when local player lands a hit
+    const hitConfirm = Boolean(localCraft && (localCraft.flags & ENTITY_FLAG_HIT_CONFIRM) !== 0)
+    this.reticleMat.color.setHex(hitConfirm ? 0xff3b8d : 0x00f0ff)
+    const retScale = hitConfirm ? 1.45 : 1.0
+    this.reticle.scale.set(retScale, 1, retScale)
 
     // Detect destroyed crafts and emit expanding neon shockwave + radial sparks
     for (const [id, prev] of this.prevCraftPos) {

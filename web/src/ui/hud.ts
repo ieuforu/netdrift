@@ -26,6 +26,9 @@ export class NetcodeHud {
   private readonly peersEl = document.getElementById('hud-peers')!
   private readonly wasmBadge = document.getElementById('wasm-badge')!
   private readonly respawnBanner = document.getElementById('respawn-banner')!
+  private readonly damageVignette = document.getElementById('damage-vignette')!
+  private lastLocalHp = 5
+  private vignetteTimer = 0
 
   private readonly sliderLatency = document.getElementById('slider-latency') as HTMLInputElement
   private readonly sliderJitter = document.getElementById('slider-jitter') as HTMLInputElement
@@ -257,9 +260,18 @@ export class NetcodeHud {
       this.scoreEl.textContent = String(localCraft.score)
       this.hpPips.forEach((pip, idx) => pip.classList.toggle('is-on', idx < localCraft.hp))
       this.respawnBanner.classList.remove('is-visible')
+      if (localCraft.hp < this.lastLocalHp) {
+        this.damageVignette.classList.add('is-hit')
+        window.clearTimeout(this.vignetteTimer)
+        this.vignetteTimer = window.setTimeout(() => {
+          this.damageVignette.classList.remove('is-hit')
+        }, 180)
+      }
+      this.lastLocalHp = localCraft.hp
     } else if (t.connected && t.serverTick > 0) {
       this.hpPips.forEach((pip) => pip.classList.remove('is-on'))
       this.respawnBanner.classList.add('is-visible')
+      this.lastLocalHp = 0
     } else {
       this.respawnBanner.classList.remove('is-visible')
     }

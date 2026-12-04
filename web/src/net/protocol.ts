@@ -13,6 +13,8 @@ export const INPUT_FIRE = 1 << 5
 export const ENTITY_FLAG_BOT = 1 << 0
 export const ENTITY_FLAG_BOOSTING = 1 << 1
 export const ENTITY_FLAG_HIT_FLASH = 1 << 2
+export const ENTITY_FLAG_SHIELDED = 1 << 3
+export const ENTITY_FLAG_HIT_CONFIRM = 1 << 4
 
 export const NET_FLAG_LAG_COMP = 1 << 0
 

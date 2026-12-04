@@ -19,9 +19,11 @@ const (
 	EntityRecordSize   = 34
 	PulseRecordSize    = 14
 
-	EntityFlagBot      uint8 = 1 << 0
-	EntityFlagBoosting uint8 = 1 << 1
-	EntityFlagHitFlash uint8 = 1 << 2
+	EntityFlagBot        uint8 = 1 << 0
+	EntityFlagBoosting   uint8 = 1 << 1
+	EntityFlagHitFlash   uint8 = 1 << 2
+	EntityFlagShielded   uint8 = 1 << 3
+	EntityFlagHitConfirm uint8 = 1 << 4
 
 	NetFlagLagComp uint8 = 1 << 0
 )

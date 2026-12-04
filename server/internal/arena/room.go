@@ -15,9 +15,13 @@ import (
 const (
 	maxInputsPerTick = 8
 	historySize      = 128
-	maxHP            = 3
+	playerMaxHP      = 5
+	botMaxHP         = 3
 	respawnTicks     = 45
 	hitFlashTicks    = 10
+	hitConfirmTicks  = 12
+	hitInvulnTicks   = 15 // 0.25s damage i-frames prevent overlapping multi-hit insta-death
+	spawnShieldTicks = 90 // 1.5s spawn/respawn protection shield
 	maxPulses        = 64
 	botBaseID        = 1000
 )
@@ -32,20 +36,23 @@ var spawnCorners = [6][2]float32{
 }
 
 type craft struct {
-	id         uint16
-	isBot      bool
-	colorIdx   uint8
-	score      uint8
-	hp         uint8
-	state      sim.CraftState
-	fireCD     float32
-	hitFlash   uint8
-	respawn    uint8
-	botPhase   float32
-	botOrbitR  float32
-	botDir     float32
-	botFireT   float32
-	botBoostT  float32
+	id          uint16
+	isBot       bool
+	colorIdx    uint8
+	score       uint8
+	hp          uint8
+	state       sim.CraftState
+	fireCD      float32
+	hitFlash    uint8
+	hitConfirm  uint8
+	invuln      uint8
+	spawnShield uint8
+	respawn     uint8
+	botPhase    float32
+	botOrbitR   float32
+	botDir      float32
+	botFireT    float32
+	botBoostT   float32
 }
 
 type pulse struct {
@@ -180,10 +187,11 @@ func (r *Room) Join(parent context.Context) (*Client, protocol.WelcomeFrame) {
 		yaw = 0
 	}
 	r.crafts[id] = &craft{
-		id:       id,
-		isBot:    false,
-		colorIdx: colorIdx,
-		hp:       maxHP,
+		id:          id,
+		isBot:       false,
+		colorIdx:    colorIdx,
+		hp:          playerMaxHP,
+		spawnShield: spawnShieldTicks,
 		state: sim.CraftState{
 			X:   spawn[0],
 			Z:   spawn[1],
@@ -265,12 +273,12 @@ func (r *Room) syncBotsLocked() {
 				id:        id,
 				isBot:     true,
 				colorIdx:  uint8((i + 1) % 6),
-				hp:        maxHP,
+				hp:        botMaxHP,
 				botPhase:  angle,
 				botOrbitR: radius,
 				botDir:    dir,
-				botFireT:  0.8 + rand.Float32()*1.2,
-				botBoostT: 2.0 + rand.Float32()*2.5,
+				botFireT:  1.4 + rand.Float32()*1.4,
+				botBoostT: 2.5 + rand.Float32()*3.0,
 				state: sim.CraftState{
 					X:   float32(math.Cos(float64(angle))) * radius,
 					Z:   float32(math.Sin(float64(angle))) * radius,
@@ -323,6 +331,15 @@ func (r *Room) step() bool {
 		}
 		if cr.hitFlash > 0 {
 			cr.hitFlash--
+		}
+		if cr.hitConfirm > 0 {
+			cr.hitConfirm--
+		}
+		if cr.invuln > 0 {
+			cr.invuln--
+		}
+		if cr.spawnShield > 0 {
+			cr.spawnShield--
 		}
 		if cr.respawn > 0 {
 			cr.respawn--
@@ -391,6 +408,15 @@ func (r *Room) step() bool {
 		if cr.hitFlash > 0 {
 			cr.hitFlash--
 		}
+		if cr.hitConfirm > 0 {
+			cr.hitConfirm--
+		}
+		if cr.invuln > 0 {
+			cr.invuln--
+		}
+		if cr.spawnShield > 0 {
+			cr.spawnShield--
+		}
 		if cr.respawn > 0 {
 			cr.respawn--
 			if cr.respawn == 0 {
@@ -408,7 +434,7 @@ func (r *Room) step() bool {
 		sim.StepCraft(&cr.state, mask, aimYaw)
 		if (mask&sim.InputFire) != 0 && cr.fireCD <= 0 {
 			r.spawnPulseLocked(cr, false, 0)
-			cr.fireCD = sim.FireCooldown * 2.2
+			cr.fireCD = sim.FireCooldown * 3.4
 		}
 	}
 
@@ -443,6 +469,12 @@ func (r *Room) step() bool {
 		}
 		if cr.hitFlash > 0 {
 			flags |= protocol.EntityFlagHitFlash
+		}
+		if cr.spawnShield > 0 {
+			flags |= protocol.EntityFlagShielded
+		}
+		if cr.hitConfirm > 0 {
+			flags |= protocol.EntityFlagHitConfirm
 		}
 		r.entBuf = append(r.entBuf, protocol.EntityState{
 			ID:         cr.id,
@@ -540,13 +572,15 @@ func (r *Room) computeBotInputLocked(bot *craft) (uint8, float32) {
 	bot.botBoostT -= sim.DT
 	if bot.botBoostT <= 0 {
 		mask |= sim.InputBoost
-		bot.botBoostT = 2.8 + rand.Float32()*3.2
+		bot.botBoostT = 3.0 + rand.Float32()*3.5
 	}
 
 	bot.botFireT -= sim.DT
-	if hasTarget && bestDistSq < 22*22 && bot.botFireT <= 0 {
+	if hasTarget && bestDistSq < 21*21 && bot.botFireT <= 0 {
+		// Human-like angular spread so bots feel fair rather than laser aimbots.
+		aimYaw += (rand.Float32() - 0.5) * 0.36
 		mask |= sim.InputFire
-		bot.botFireT = 0.75 + rand.Float32()*1.1
+		bot.botFireT = 1.25 + rand.Float32()*1.15
 	}
 
 	return mask, aimYaw
@@ -561,9 +595,13 @@ func (r *Room) spawnPulseLocked(owner *craft, lagComp bool, rttMs uint16) {
 	startX := owner.state.X + dirX*(sim.CraftRadius+0.45)
 	startZ := owner.state.Z + dirZ*(sim.CraftRadius+0.45)
 
-	// Optional lag-compensated fast hit test against historical target positions.
-	if lagComp && rttMs >= 30 {
-		rewindTicks := uint32(rttMs/2) / 16
+	// Lag-compensated close/mid-range check accounting for client entity interpolation (~35ms) + half RTT.
+	if lagComp && !owner.isBot {
+		effectiveMs := uint32(rttMs)/2 + 35
+		rewindTicks := effectiveMs / 16
+		if rewindTicks < 2 {
+			rewindTicks = 2
+		}
 		if rewindTicks > 20 {
 			rewindTicks = 20
 		}
@@ -572,16 +610,33 @@ func (r *Room) spawnPulseLocked(owner *craft, lagComp bool, rttMs uint16) {
 			slot := &r.history[targetTick%historySize]
 			if slot.tick == targetTick {
 				rayDist := sim.PulseSpeed * (float32(rewindTicks) * sim.DT)
+				if rayDist > 8.5 {
+					rayDist = 8.5
+				}
+				// Clip ray against arena pillars so lag compensation never shoots through cover.
+				maxAllowed := rayDist
+				for _, p := range sim.Pillars {
+					if d, hit := rayCircleDist(startX, startZ, dirX, dirZ, maxAllowed, p[0], p[1], sim.PillarRadius+sim.PulseRadius); hit && d < maxAllowed {
+						maxAllowed = d
+					}
+				}
+				hitRadius := sim.CraftRadius + sim.PulseRadius + 0.16
+				var bestVictim *craft
+				bestD := maxAllowed
 				for _, hp := range slot.pos {
 					if hp.id == owner.id {
 						continue
 					}
-					if rayHitsCircle(startX, startZ, dirX, dirZ, rayDist, hp.x, hp.z, sim.CraftRadius+sim.PulseRadius) {
-						if victim, ok := r.crafts[hp.id]; ok && victim.respawn == 0 {
-							r.damageCraftLocked(owner, victim, dirX, dirZ)
-							return
+					if d, hit := rayCircleDist(startX, startZ, dirX, dirZ, bestD, hp.x, hp.z, hitRadius); hit && d < bestD {
+						if v, ok := r.crafts[hp.id]; ok && v.respawn == 0 {
+							bestD = d
+							bestVictim = v
 						}
 					}
+				}
+				if bestVictim != nil {
+					r.damageCraftLocked(owner, bestVictim, dirX, dirZ)
+					return
 				}
 			}
 		}
@@ -601,20 +656,48 @@ func (r *Room) spawnPulseLocked(owner *craft, lagComp bool, rttMs uint16) {
 	})
 }
 
-func rayHitsCircle(ox, oz, dx, dz, maxDist, cx, cz, radius float32) bool {
+func rayCircleDist(ox, oz, dx, dz, maxDist, cx, cz, radius float32) (float32, bool) {
 	fx := cx - ox
 	fz := cz - oz
 	proj := fx*dx + fz*dz
-	if proj < 0 || proj > maxDist {
-		return false
+	if proj < -radius || proj > maxDist+radius {
+		return 0, false
 	}
-	perpSq := (fx*fx + fz*fz) - proj*proj
-	return perpSq <= radius*radius
+	clamped := proj
+	if clamped < 0 {
+		clamped = 0
+	} else if clamped > maxDist {
+		clamped = maxDist
+	}
+	px := ox + dx*clamped - cx
+	pz := oz + dz*clamped - cz
+	if px*px+pz*pz <= radius*radius {
+		return clamped, true
+	}
+	return 0, false
+}
+
+func segmentHitsCircle(ax, az, bx, bz, cx, cz, radius float32) bool {
+	abx := bx - ax
+	abz := bz - az
+	abLenSq := abx*abx + abz*abz
+	t := float32(0.0)
+	if abLenSq > 1e-8 {
+		t = ((cx-ax)*abx + (cz-az)*abz) / abLenSq
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+	}
+	px := ax + abx*t - cx
+	pz := az + abz*t - cz
+	return px*px+pz*pz <= radius*radius
 }
 
 func (r *Room) stepPulsesLocked() {
-	hitDist := sim.CraftRadius + sim.PulseRadius
-	hitDistSq := hitDist * hitDist
+	hitRadius := sim.CraftRadius + sim.PulseRadius + 0.14
+	pillarRadius := sim.PillarRadius + sim.PulseRadius
 	alive := r.pulses[:0]
 
 	for _, p := range r.pulses {
@@ -622,13 +705,21 @@ func (r *Room) stepPulsesLocked() {
 		if p.ttl <= 0 {
 			continue
 		}
+		prevX, prevZ := p.x, p.z
 		p.x += p.vx * sim.DT
 		p.z += p.vz * sim.DT
 
 		if p.x < -sim.ArenaHalf || p.x > sim.ArenaHalf || p.z < -sim.ArenaHalf || p.z > sim.ArenaHalf {
 			continue
 		}
-		if sim.HitsPillar(p.x, p.z, sim.PulseRadius) {
+		pillarHit := false
+		for _, pil := range sim.Pillars {
+			if segmentHitsCircle(prevX, prevZ, p.x, p.z, pil[0], pil[1], pillarRadius) {
+				pillarHit = true
+				break
+			}
+		}
+		if pillarHit {
 			continue
 		}
 
@@ -637,9 +728,7 @@ func (r *Room) stepPulsesLocked() {
 			if victim.id == p.ownerID || victim.respawn > 0 {
 				continue
 			}
-			dx := victim.state.X - p.x
-			dz := victim.state.Z - p.z
-			if dx*dx+dz*dz <= hitDistSq {
+			if segmentHitsCircle(prevX, prevZ, p.x, p.z, victim.state.X, victim.state.Z, hitRadius) {
 				owner := r.crafts[p.ownerID]
 				r.damageCraftLocked(owner, victim, p.vx/sim.PulseSpeed, p.vz/sim.PulseSpeed)
 				hit = true
@@ -654,9 +743,17 @@ func (r *Room) stepPulsesLocked() {
 }
 
 func (r *Room) damageCraftLocked(attacker, victim *craft, dirX, dirZ float32) {
+	// Spawn shield & short post-hit i-frames absorb overlapping hits cleanly.
+	if victim.spawnShield > 0 || victim.invuln > 0 {
+		return
+	}
 	victim.hitFlash = hitFlashTicks
-	victim.state.VX += dirX * 9.5
-	victim.state.VZ += dirZ * 9.5
+	victim.invuln = hitInvulnTicks
+	if attacker != nil {
+		attacker.hitConfirm = hitConfirmTicks
+	}
+	victim.state.VX += dirX * 7.5
+	victim.state.VZ += dirZ * 7.5
 	if victim.hp > 1 {
 		victim.hp--
 		return
@@ -670,8 +767,15 @@ func (r *Room) damageCraftLocked(attacker, victim *craft, dirX, dirZ float32) {
 
 func (r *Room) respawnCraftLocked(cr *craft) {
 	corner := spawnCorners[rand.IntN(len(spawnCorners))]
-	cr.hp = maxHP
+	if cr.isBot {
+		cr.hp = botMaxHP
+		cr.spawnShield = 30
+	} else {
+		cr.hp = playerMaxHP
+		cr.spawnShield = spawnShieldTicks
+	}
 	cr.hitFlash = 0
+	cr.invuln = 0
 	cr.state = sim.CraftState{
 		X: corner[0] + (rand.Float32()-0.5)*2.0,
 		Z: corner[1] + (rand.Float32()-0.5)*2.0,
