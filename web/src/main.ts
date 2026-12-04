@@ -17,7 +17,9 @@ async function boot() {
   const room = getRoomFromUrl()
   const engine = new NetcodeEngine(sim, room)
   const scene = new ArenaScene(canvas, sim.arenaHalf, sim.pillarRadius)
-  const hud = new NetcodeHud(engine)
+  const hud = new NetcodeHud(engine, (pixel) => {
+    scene.pixelMode = pixel
+  })
 
   const keys = new Set<string>()
   let mouseFire = false

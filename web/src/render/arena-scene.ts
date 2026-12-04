@@ -140,6 +140,13 @@ export class ArenaScene {
   private readonly sparkMesh: THREE.InstancedMesh
   private readonly ringMesh: THREE.InstancedMesh
 
+  private readonly pixelTarget: THREE.WebGLRenderTarget
+  private readonly postScene: THREE.Scene
+  private readonly postCamera: THREE.OrthographicCamera
+  private readonly postMat: THREE.ShaderMaterial
+  private pixelFrameAcc = 0
+  pixelMode = false
+
   private readonly ghostGroup: THREE.Group
   private readonly driftLine: THREE.Line
   private readonly driftPos: Float32Array
@@ -410,12 +417,99 @@ export class ArenaScene {
     this.reticle = new THREE.Mesh(retGeo, this.reticleMat)
     this.reticle.position.y = 0.06
     this.scene.add(this.reticle)
+
+    // 10. Pixel 2.5D Bayer Dither post-processing pipeline (240p chunky retro + 1px outline + 20fps cadence)
+    const pixelW = 240
+    const pixelH = Math.max(135, Math.round((pixelW * window.innerHeight) / Math.max(1, window.innerWidth)))
+    this.pixelTarget = new THREE.WebGLRenderTarget(pixelW, pixelH, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      depthBuffer: true,
+    })
+    this.postScene = new THREE.Scene()
+    this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
+    this.postMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: this.pixelTarget.texture },
+        uRes: { value: new THREE.Vector2(pixelW, pixelH) },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tDiffuse;
+        uniform vec2 uRes;
+        varying vec2 vUv;
+
+        float bayer4(vec2 p) {
+          int x = int(mod(p.x, 4.0));
+          int y = int(mod(p.y, 4.0));
+          int i = y * 4 + x;
+          if (i == 0) return 0.0 / 16.0;
+          if (i == 1) return 8.0 / 16.0;
+          if (i == 2) return 2.0 / 16.0;
+          if (i == 3) return 10.0 / 16.0;
+          if (i == 4) return 12.0 / 16.0;
+          if (i == 5) return 4.0 / 16.0;
+          if (i == 6) return 14.0 / 16.0;
+          if (i == 7) return 6.0 / 16.0;
+          if (i == 8) return 3.0 / 16.0;
+          if (i == 9) return 11.0 / 16.0;
+          if (i == 10) return 1.0 / 16.0;
+          if (i == 11) return 9.0 / 16.0;
+          if (i == 12) return 15.0 / 16.0;
+          if (i == 13) return 7.0 / 16.0;
+          if (i == 14) return 13.0 / 16.0;
+          return 5.0 / 16.0;
+        }
+
+        float lumaOf(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+        void main() {
+          vec2 pix = floor(vUv * uRes);
+          vec2 uvSnap = (pix + 0.5) / uRes;
+          vec2 px = 1.0 / uRes;
+          vec3 col = texture2D(tDiffuse, uvSnap).rgb;
+
+          // Lift pitch-black into retro dusk-indigo & warm up midtones so Bayer dither pops clearly
+          float l = lumaOf(col);
+          col = mix(vec3(0.08, 0.07, 0.17), col * 1.18 + vec3(0.04, 0.02, 0.06), smoothstep(0.02, 0.32, l));
+
+          // Crisp 1px pixel-art dark outline on bright silhouettes
+          float lN = lumaOf(texture2D(tDiffuse, uvSnap + vec2(0.0, px.y)).rgb);
+          float lS = lumaOf(texture2D(tDiffuse, uvSnap - vec2(0.0, px.y)).rgb);
+          float lE = lumaOf(texture2D(tDiffuse, uvSnap + vec2(px.x, 0.0)).rgb);
+          float lW = lumaOf(texture2D(tDiffuse, uvSnap - vec2(px.x, 0.0)).rgb);
+          float edge = max(max(lN, lS), max(lE, lW)) - l;
+          if (edge > 0.28) {
+            col *= 0.25;
+          }
+
+          // Strong 4x4 Bayer ordered dithering + crisp 5-tier pixel palette
+          float d = (bayer4(pix) - 0.5) * 1.15;
+          float steps = 5.0;
+          col = clamp(floor(col * steps + d + 0.5) / steps, 0.0, 1.0);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    })
+    this.postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.postMat))
   }
 
   resize(width: number, height: number): void {
     this.camera.aspect = width / Math.max(1, height)
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(width, height, false)
+    const pixelW = 240
+    const pixelH = Math.max(135, Math.round((pixelW * height) / Math.max(1, width)))
+    this.pixelTarget.setSize(pixelW, pixelH)
+    this.postMat.uniforms.uRes.value.set(pixelW, pixelH)
   }
 
   setPointer(clientX: number, clientY: number): void {
@@ -709,7 +803,23 @@ export class ArenaScene {
     this.camera.position.set(this.camTarget.x, 25.5, this.camTarget.z + 18.5)
     this.camera.lookAt(this.camTarget.x, 0, this.camTarget.z - 1.2)
 
-    this.renderer.render(this.scene, this.camera)
-    this.drawCalls = this.renderer.info.render.calls
+    if (this.pixelMode) {
+      // Authentic stepped 20fps pixel-art animation cadence (matching pixel-vfx-codex 2.5D!)
+      this.pixelFrameAcc += dt
+      if (this.pixelFrameAcc >= 1 / 24) {
+        this.pixelFrameAcc = 0
+        this.renderer.setRenderTarget(this.pixelTarget)
+        this.renderer.render(this.scene, this.camera)
+        const sceneCalls = this.renderer.info.render.calls
+        this.renderer.setRenderTarget(null)
+        this.renderer.render(this.postScene, this.postCamera)
+        this.drawCalls = sceneCalls + this.renderer.info.render.calls
+      }
+    } else {
+      this.pixelFrameAcc = 1
+      this.renderer.setRenderTarget(null)
+      this.renderer.render(this.scene, this.camera)
+      this.drawCalls = this.renderer.info.render.calls
+    }
   }
 }

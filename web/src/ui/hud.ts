@@ -48,6 +48,8 @@ export class NetcodeHud {
   private readonly togInterp = document.getElementById('tog-interp') as HTMLInputElement
   private readonly togLagComp = document.getElementById('tog-lagcomp') as HTMLInputElement
   private readonly togGhost = document.getElementById('tog-ghost') as HTMLInputElement
+  private readonly togPixel = document.getElementById('tog-pixel') as HTMLInputElement
+  private readonly onPixelToggle?: (enabled: boolean) => void
 
   private readonly tFps = document.getElementById('t-fps')!
   private readonly tRtt = document.getElementById('t-rtt')!
@@ -66,8 +68,9 @@ export class NetcodeHud {
 
   private lastHudUpdate = 0
 
-  constructor(engine: NetcodeEngine) {
+  constructor(engine: NetcodeEngine, onPixelToggle?: (enabled: boolean) => void) {
     this.engine = engine
+    this.onPixelToggle = onPixelToggle
 
     // Room invite link + accessible copy-button (Invoker Commands + fallback)
     const roomLinkEl = document.getElementById('room-link')!
@@ -239,6 +242,9 @@ export class NetcodeHud {
     })
     this.togGhost.addEventListener('change', () => {
       this.engine.toggles.showGhost = this.togGhost.checked
+    })
+    this.togPixel.addEventListener('change', () => {
+      this.onPixelToggle?.(this.togPixel.checked)
     })
   }
 
