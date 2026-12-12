@@ -1,5 +1,7 @@
 # netdrift
 
+[![CI](https://github.com/ieuforu/netdrift/actions/workflows/ci.yml/badge.svg)](https://github.com/ieuforu/netdrift/actions/workflows/ci.yml)
+
 > **3D Multiplayer Netcode Playground** — inject real latency, jitter, and packet loss live, and watch Client-Side Prediction, Server Reconciliation, Entity Interpolation, and Lag Compensation work in real time.
 
 **[Live Arena → https://netdrift.selena.ink](https://netdrift.selena.ink)**
