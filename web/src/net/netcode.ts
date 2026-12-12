@@ -109,6 +109,8 @@ export class NetcodeEngine {
   private reconnectTimer = 0
   private destroyed = false
   private playerId = 0
+  private hasAck = false
+  private hasRttAck = false
   private lastRttAckSeq = 0
   private lastServerTick = 0
   private hasSnapshot = false
@@ -189,6 +191,15 @@ export class NetcodeEngine {
       if (this.ws !== ws) return
       this.telemetry.connected = false
       this.ws = null
+      this.playerId = 0
+      this.hasAck = false
+      this.hasRttAck = false
+      this.localAlive = false
+      this.initializedLocal = false
+      this.serverLocal = null
+      this.ghost.active = false
+      this.pending.length = 0
+      this.telemetry.pendingInputs = 0
       if (!this.destroyed) {
         this.reconnectTimer = window.setTimeout(() => this.connect(), 1000)
       }
@@ -218,12 +229,19 @@ export class NetcodeEngine {
     if (type === MSG_WELCOME) {
       const welcome = decodeWelcome(buf)
       this.playerId = welcome.playerId
+      this.hasAck = false
+      this.hasRttAck = false
       this.lastRttAckSeq = 0
       this.lastServerTick = 0
       this.hasSnapshot = false
+      this.nextSeq = 1
+      this.localAlive = false
+      this.serverLocal = null
+      this.ghost.active = false
       this.telemetry.playerId = welcome.playerId
       this.telemetry.peerCount = welcome.roomPeers
       this.pending.length = 0
+      this.telemetry.pendingInputs = 0
       this.snapshots.length = 0
       this.initializedLocal = false
       return
@@ -243,9 +261,18 @@ export class NetcodeEngine {
       this.telemetry.serverStepUs = snap.serverStepUs
       this.telemetry.serverTick = snap.serverTick
 
-      if (snap.ackSeq > this.lastRttAckSeq && snap.echoClientTimeMs > 0) {
+      if (!this.hasAck && (snap.ackSeq !== 0 || snap.echoClientTimeMs !== 0)) {
+        this.hasAck = true
+      }
+
+      if (
+        this.hasAck &&
+        snap.echoClientTimeMs > 0 &&
+        (!this.hasRttAck || !isTickOlderOrEqual(snap.ackSeq, this.lastRttAckSeq))
+      ) {
+        this.hasRttAck = true
         this.lastRttAckSeq = snap.ackSeq
-        const sampleRtt = Math.max(0, (Math.round(now) >>> 0) - snap.echoClientTimeMs)
+        const sampleRtt = Math.max(0, ((Math.round(now) >>> 0) - snap.echoClientTimeMs) | 0)
         if (sampleRtt < 2000) {
           this.telemetry.rttMs =
             this.telemetry.rttMs === 0 ? sampleRtt : this.telemetry.rttMs * 0.75 + sampleRtt * 0.25
@@ -265,6 +292,8 @@ export class NetcodeEngine {
       }
       this.telemetry.peerCount = Math.max(1, humans)
 
+      this.prunePending(snap.ackSeq)
+
       if (localEnt) {
         this.localAlive = true
         this.localScore = localEnt.score
@@ -272,26 +301,45 @@ export class NetcodeEngine {
         this.localColorIdx = localEnt.colorIdx
         this.localFlags = localEnt.flags
         this.serverLocal = localEnt
-        this.reconcileLocal(localEnt, snap.ackSeq)
+        this.reconcileLocal(localEnt)
       } else {
         this.localAlive = false
+        this.initializedLocal = false
         this.serverLocal = null
         this.ghost.active = false
+        this.smoothErrX = 0
+        this.smoothErrZ = 0
       }
     }
   }
 
-  private reconcileLocal(serverEnt: EntityState, ackSeq: number): void {
-    // Discard acknowledged inputs
-    let drop = 0
-    while (drop < this.pending.length && this.pending[drop].seq <= ackSeq) {
-      drop++
-    }
-    if (drop > 0) {
-      this.pending.splice(0, drop)
+  private prunePending(ackSeq: number): void {
+    if (this.hasAck) {
+      let drop = 0
+      while (drop < this.pending.length && isTickOlderOrEqual(this.pending[drop].seq, ackSeq)) {
+        drop++
+      }
+      if (drop > 0) {
+        this.pending.splice(0, drop)
+      }
     }
     this.telemetry.pendingInputs = this.pending.length
+  }
 
+  private replayPending(): number {
+    const count = Math.min(this.pending.length, 256)
+    for (let i = 0; i < count; i++) {
+      this.sim.replayMasks[i] = this.pending[i].mask
+      this.sim.replayYaws[i] = this.pending[i].aimYaw
+    }
+    if (count > 0) {
+      this.sim.replay(count)
+      this.telemetry.wasmReplayUs = this.sim.lastBatchUs
+    }
+    return count
+  }
+
+  private reconcileLocal(serverEnt: EntityState): void {
     if (!this.initializedLocal) {
       this.sim.reset(
         serverEnt.x,
@@ -302,9 +350,10 @@ export class NetcodeEngine {
         serverEnt.boostCd,
         serverEnt.boostTimer,
       )
-      this.prevX = serverEnt.x
-      this.prevZ = serverEnt.z
-      this.prevYaw = serverEnt.yaw
+      this.telemetry.replayedTicks = this.toggles.prediction ? this.replayPending() : 0
+      this.prevX = this.sim.state[0]
+      this.prevZ = this.sim.state[1]
+      this.prevYaw = this.sim.state[4]
       this.smoothErrX = 0
       this.smoothErrZ = 0
       this.initializedLocal = true
@@ -321,6 +370,9 @@ export class NetcodeEngine {
         serverEnt.boostCd,
         serverEnt.boostTimer,
       )
+      this.prevX = serverEnt.x
+      this.prevZ = serverEnt.z
+      this.prevYaw = serverEnt.yaw
       this.smoothErrX = 0
       this.smoothErrZ = 0
       this.telemetry.replayedTicks = 0
@@ -348,16 +400,7 @@ export class NetcodeEngine {
     )
 
     // Replay all unacknowledged inputs in ONE Zig WASM batch call!
-    const count = Math.min(this.pending.length, 256)
-    for (let i = 0; i < count; i++) {
-      this.sim.replayMasks[i] = this.pending[i].mask
-      this.sim.replayYaws[i] = this.pending[i].aimYaw
-    }
-    if (count > 0) {
-      this.sim.replay(count)
-      this.telemetry.wasmReplayUs = this.sim.lastBatchUs
-    }
-    this.telemetry.replayedTicks = count
+    this.telemetry.replayedTicks = this.replayPending()
 
     const afterX = this.sim.state[0]
     const afterZ = this.sim.state[1]
@@ -398,20 +441,22 @@ export class NetcodeEngine {
       steps++
 
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.playerId > 0) {
-        const seq = this.nextSeq++
-        const clientTimeMs = Math.round(performance.now()) >>> 0
+        const seq = this.nextSeq
+        this.nextSeq = (this.nextSeq + 1) >>> 0
+        const clientTimeMs = Math.round(now) >>> 0
         const frame = encodeInput(seq, inputMask, aimYaw, clientTimeMs)
         this.ws.send(frame)
         this.txBytesWindow += INPUT_FRAME_SIZE
+
+        this.pending.push({ seq, mask: inputMask, aimYaw })
+        if (this.pending.length > 240) {
+          this.pending.shift()
+        }
 
         if (this.toggles.prediction && this.initializedLocal && this.localAlive) {
           this.prevX = this.sim.state[0]
           this.prevZ = this.sim.state[1]
           this.prevYaw = this.sim.state[4]
-          this.pending.push({ seq, mask: inputMask, aimYaw })
-          if (this.pending.length > 240) {
-            this.pending.shift()
-          }
           this.sim.step(inputMask, aimYaw)
         }
       }
@@ -520,8 +565,13 @@ export class NetcodeEngine {
         }
       }
       if (!older || !newer) {
-        older = this.snapshots[this.snapshots.length - 2]
-        newer = this.snapshots[this.snapshots.length - 1]
+        if (renderTime < this.snapshots[0].receivedAt) {
+          older = this.snapshots[0]
+          newer = this.snapshots[1]
+        } else {
+          older = this.snapshots[this.snapshots.length - 2]
+          newer = this.snapshots[this.snapshots.length - 1]
+        }
       }
     }
 

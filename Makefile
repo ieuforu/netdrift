@@ -13,6 +13,7 @@ build: web
 
 test:
 	cd server && go test -race -v ./...
+	cd web && pnpm test
 
 run: build
 	./netdrift --addr :8080

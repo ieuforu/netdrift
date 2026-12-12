@@ -38,6 +38,7 @@ func (h *packetHeap) Pop() any     { old := *h; n := len(old); x := old[n-1]; *h
 // real latency, jitter, and Bernoulli packet loss on binary frames.
 type Pipe struct {
 	mu      sync.Mutex
+	closed  bool
 	cfg     Config
 	q       packetHeap
 	seq     uint64
@@ -67,24 +68,30 @@ func (p *Pipe) SetConfig(cfg Config) {
 }
 
 // Enqueue copies payload (so caller buffers may be reused) and schedules delivery.
-// Returns false if dropped due to simulated packet loss or queue saturation.
+// Returns false if dropped due to simulated packet loss, pipe closure, or queue saturation.
 func (p *Pipe) Enqueue(payload []byte) bool {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
 	cfg := p.cfg
 	if cfg.LossPct > 0 && rand.IntN(100) < cfg.LossPct {
 		p.mu.Unlock()
 		return false
 	}
 	if cfg.DelayMs <= 0 && cfg.JitterMs <= 0 && len(p.q) == 0 {
-		p.mu.Unlock()
 		cp := make([]byte, len(payload))
 		copy(cp, payload)
+		var sent bool
 		select {
 		case p.out <- cp:
-			return true
+			sent = true
 		default:
-			return false
+			sent = false
 		}
+		p.mu.Unlock()
+		return sent
 	}
 	if len(p.q) >= p.maxSize {
 		p.mu.Unlock()
@@ -120,7 +127,13 @@ func (p *Pipe) Enqueue(payload []byte) bool {
 }
 
 func (p *Pipe) run(ctx context.Context) {
-	defer close(p.out)
+	defer func() {
+		p.mu.Lock()
+		p.closed = true
+		p.q = nil
+		close(p.out)
+		p.mu.Unlock()
+	}()
 	timer := time.NewTimer(time.Hour)
 	if !timer.Stop() {
 		<-timer.C
@@ -128,22 +141,25 @@ func (p *Pipe) run(ctx context.Context) {
 	defer timer.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		p.mu.Lock()
 		var wait time.Duration
 		hasNext := len(p.q) > 0
 		if hasNext {
 			now := time.Now()
 			for len(p.q) > 0 && !p.q[0].deliverAt.After(now) {
+				if ctx.Err() != nil {
+					p.mu.Unlock()
+					return
+				}
 				pkt := heap.Pop(&p.q).(scheduledPacket)
-				p.mu.Unlock()
 				select {
 				case p.out <- pkt.payload:
-				case <-ctx.Done():
-					return
 				default:
 					// Drop stale frame if downstream consumer is backed up.
 				}
-				p.mu.Lock()
 			}
 			hasNext = len(p.q) > 0
 			if hasNext {

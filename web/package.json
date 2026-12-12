@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --import ./test/ts-loader.mjs --test ./test/netcode.test.mjs"
   },
   "dependencies": {
     "three": "^0.175.0"
