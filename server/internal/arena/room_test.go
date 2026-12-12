@@ -371,3 +371,162 @@ func TestRoomCapsPlayerIDWraparoundAndDeadRoomRace(t *testing.T) {
 		t.Fatalf("dead-room race failure: %v", e)
 	}
 }
+
+func TestHubAndRoomJoinHonorCanceledContextWithoutSpinning(t *testing.T) {
+	// 1. Canceled client parent context must not allocate a player slot or pipes.
+	liveCtx, liveCancel := context.WithCancel(context.Background())
+	defer liveCancel()
+
+	hub := NewHub(liveCtx, 0)
+	room, err := hub.GetOrCreate("ctx-guard")
+	if err != nil {
+		t.Fatalf("GetOrCreate: %v", err)
+	}
+
+	deadClientCtx, deadClientCancel := context.WithCancel(liveCtx)
+	deadClientCancel()
+
+	if _, _, err := room.Join(deadClientCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from room.Join with canceled parent, got %v", err)
+	}
+	if got := room.HumanCount(); got != 0 {
+		t.Fatalf("expected 0 humans after canceled Join, got %d", got)
+	}
+	if _, _, err := hub.Join(deadClientCtx, "ctx-guard"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from hub.Join with canceled parent, got %v", err)
+	}
+
+	// 2. Canceled Hub root context must terminate hub.Join immediately rather than spinning on ErrRoomClosed.
+	shutCtx, shutCancel := context.WithCancel(context.Background())
+	shutHub := NewHub(shutCtx, 1)
+	shutCancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, joinErr := shutHub.Join(context.Background(), "shutdown-lobby")
+		done <- joinErr
+	}()
+
+	select {
+	case joinErr := <-done:
+		if !errors.Is(joinErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled from hub.Join after hub shutdown, got %v", joinErr)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("hub.Join spun infinitely after Hub context was canceled")
+	}
+}
+
+func TestLagCompPillarOcclusionAndEndpointHullHit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	room := newManualTestRoom(ctx)
+	defer room.Close()
+
+	shooter, _, err := room.Join(ctx)
+	if err != nil {
+		t.Fatalf("shooter Join: %v", err)
+	}
+	victim, _, err := room.Join(ctx)
+	if err != nil {
+		t.Fatalf("victim Join: %v", err)
+	}
+
+	// Case 1: Victim hiding behind arena pillar (9.5, 9.5) at legal position (6.44, 9.4).
+	// Shooter fires along +Z from (7.5, 4.5) -> muzzle (7.5, 5.8).
+	// The bolt enters the solid pillar at z=7.87 before reaching victim's hull, even though
+	// victim's center projection (3.6m) is slightly smaller than pillar's center projection (3.7m).
+	shooter.ApplyNetConfig(protocol.NetConfig{
+		LatencyMs:  160,
+		SnapshotHz: 60,
+		LagComp:    true,
+	})
+
+	shooterCraft := room.crafts[shooter.ID]
+	victimCraft := room.crafts[victim.ID]
+
+	for i := 0; i < 12; i++ {
+		shooterCraft.state = sim.CraftState{X: 7.5, Z: 4.5, Yaw: 0}
+		victimCraft.state = sim.CraftState{X: 6.44, Z: 9.4, Yaw: 0}
+		victimCraft.spawnShield = 0
+		victimCraft.invuln = 0
+		room.step()
+		select {
+		case <-shooter.OutPipe.Out():
+		default:
+		}
+		select {
+		case <-victim.OutPipe.Out():
+		default:
+		}
+	}
+
+	shooterCraft.state = sim.CraftState{X: 7.5, Z: 4.5, Yaw: 0}
+	shooterCraft.fireCD = 0
+	victimCraft.state = sim.CraftState{X: 6.44, Z: 9.4, Yaw: 0}
+	victimCraft.spawnShield = 0
+	victimCraft.invuln = 0
+
+	shooter.PushInput(protocol.InputFrame{
+		Seq:          1,
+		Mask:         sim.InputFire,
+		AimYaw:       0,
+		ClientTimeMs: 100,
+	})
+	room.step()
+
+	if victimCraft.hp != playerMaxHP {
+		t.Fatalf("lag compensation shot straight through solid pillar cover: victim hp=%d, want %d", victimCraft.hp, playerMaxHP)
+	}
+
+	// Case 2: Open-lane shot where victim center (9.2m from muzzle) exceeds max rayDist (8.5m),
+	// while victim's front hull (9.2 - 1.39 = 7.81m < 8.5m) is squarely inside the lag-comp ray.
+	shooter.ApplyNetConfig(protocol.NetConfig{
+		LatencyMs:  420,
+		SnapshotHz: 60,
+		LagComp:    true,
+	})
+	room.pulses = room.pulses[:0]
+	for i := 0; i < 20; i++ {
+		shooterCraft.state = sim.CraftState{X: 0, Z: -5.0, Yaw: 0}
+		victimCraft.state = sim.CraftState{X: 0, Z: 5.5, Yaw: 0}
+		victimCraft.spawnShield = 0
+		victimCraft.invuln = 0
+		room.step()
+		select {
+		case <-shooter.OutPipe.Out():
+		default:
+		}
+		select {
+		case <-victim.OutPipe.Out():
+		default:
+		}
+	}
+
+	// Pre-fill active pulses to maxPulses to verify instant lag-comp hit doesn't evict an unrelated live pulse.
+	room.pulses = room.pulses[:0]
+	for id := uint16(1); id <= maxPulses; id++ {
+		room.pulses = append(room.pulses, pulse{id: id, ownerID: victim.ID, x: -18, z: 0, vx: 0, vz: 1, ttl: 0.9})
+	}
+
+	shooterCraft.state = sim.CraftState{X: 0, Z: -5.0, Yaw: 0}
+	shooterCraft.fireCD = 0
+	victimCraft.state = sim.CraftState{X: 0, Z: 5.5, Yaw: 0}
+	victimCraft.spawnShield = 0
+	victimCraft.invuln = 0
+
+	room.mu.Lock()
+	room.spawnPulseLocked(shooterCraft, true, 420)
+	gotPulses := len(room.pulses)
+	gotHP := victimCraft.hp
+	room.mu.Unlock()
+
+	if gotHP != playerMaxHP-1 {
+		t.Fatalf("expected endpoint front-hull lag-comp hit to register: victim hp=%d, want %d", gotHP, playerMaxHP-1)
+	}
+	if gotPulses != maxPulses {
+		t.Fatalf("instant lag-comp hit evicted unrelated live pulse: len(pulses)=%d, want %d", gotPulses, maxPulses)
+	}
+}
+

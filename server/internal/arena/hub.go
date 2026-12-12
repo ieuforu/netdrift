@@ -74,9 +74,16 @@ func NormalizeRoom(raw string) string {
 }
 
 func (h *Hub) GetOrCreate(rawName string) (*Room, error) {
+	if err := h.ctx.Err(); err != nil {
+		return nil, err
+	}
 	name := NormalizeRoom(rawName)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if err := h.ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if room, ok := h.rooms[name]; ok {
 		if !room.IsClosed() {
@@ -109,6 +116,12 @@ func (h *Hub) GetOrCreate(rawName string) (*Room, error) {
 
 func (h *Hub) Join(parent context.Context, rawName string) (*Client, protocol.WelcomeFrame, error) {
 	for {
+		if err := parent.Err(); err != nil {
+			return nil, protocol.WelcomeFrame{}, err
+		}
+		if err := h.ctx.Err(); err != nil {
+			return nil, protocol.WelcomeFrame{}, err
+		}
 		room, err := h.GetOrCreate(rawName)
 		if err != nil {
 			return nil, protocol.WelcomeFrame{}, err

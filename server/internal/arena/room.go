@@ -235,9 +235,15 @@ func (r *Room) allocPlayerIDLocked() (uint16, bool) {
 }
 
 func (r *Room) Join(parent context.Context) (*Client, protocol.WelcomeFrame, error) {
+	if err := parent.Err(); err != nil {
+		return nil, protocol.WelcomeFrame{}, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if err := parent.Err(); err != nil {
+		return nil, protocol.WelcomeFrame{}, err
+	}
 	if r.closed || r.ctx.Err() != nil {
 		r.closed = true
 		return nil, protocol.WelcomeFrame{}, ErrRoomClosed
@@ -721,9 +727,6 @@ func (r *Room) computeBotInputLocked(bot *craft) (uint8, float32) {
 }
 
 func (r *Room) spawnPulseLocked(owner *craft, lagComp bool, rttMs uint16) {
-	if len(r.pulses) >= maxPulses {
-		r.pulses = r.pulses[1:]
-	}
 	dirX := float32(math.Sin(float64(owner.state.Yaw)))
 	dirZ := float32(math.Cos(float64(owner.state.Yaw)))
 	startX := owner.state.X + dirX*(sim.CraftRadius+0.45)
@@ -776,6 +779,10 @@ func (r *Room) spawnPulseLocked(owner *craft, lagComp bool, rttMs uint16) {
 		}
 	}
 
+	if len(r.pulses) >= maxPulses {
+		copy(r.pulses, r.pulses[1:])
+		r.pulses = r.pulses[:maxPulses-1]
+	}
 	id := r.nextPulseID
 	r.nextPulseID++
 	r.pulses = append(r.pulses, pulse{
@@ -797,18 +804,25 @@ func rayCircleDist(ox, oz, dx, dz, maxDist, cx, cz, radius float32) (float32, bo
 	if proj < -radius || proj > maxDist+radius {
 		return 0, false
 	}
-	clamped := proj
-	if clamped < 0 {
-		clamped = 0
-	} else if clamped > maxDist {
-		clamped = maxDist
+	px := fx - dx*proj
+	pz := fz - dz*proj
+	perpSq := px*px + pz*pz
+	rSq := radius * radius
+	if perpSq > rSq {
+		return 0, false
 	}
-	px := ox + dx*clamped - cx
-	pz := oz + dz*clamped - cz
-	if px*px+pz*pz <= radius*radius {
-		return clamped, true
+	halfChord := float32(math.Sqrt(float64(rSq - perpSq)))
+	if proj+halfChord < 0 {
+		return 0, false
 	}
-	return 0, false
+	tEnter := proj - halfChord
+	if tEnter > maxDist {
+		return 0, false
+	}
+	if tEnter < 0 {
+		tEnter = 0
+	}
+	return tEnter, true
 }
 
 func segmentHitsCircle(ax, az, bx, bz, cx, cz, radius float32) bool {
