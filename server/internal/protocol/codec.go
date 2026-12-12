@@ -29,8 +29,9 @@ const (
 )
 
 var (
-	ErrShortFrame  = errors.New("protocol: frame too short")
-	ErrUnknownType = errors.New("protocol: unknown message type")
+	ErrShortFrame   = errors.New("protocol: frame too short")
+	ErrUnknownType  = errors.New("protocol: unknown message type")
+	ErrInvalidValue = errors.New("protocol: invalid value")
 )
 
 type InputFrame struct {
@@ -97,10 +98,14 @@ func DecodeInput(buf []byte) (InputFrame, error) {
 	if buf[0] != MsgInput {
 		return InputFrame{}, ErrUnknownType
 	}
+	aimYaw := math.Float32frombits(binary.BigEndian.Uint32(buf[6:10]))
+	if math.IsNaN(float64(aimYaw)) || math.IsInf(float64(aimYaw), 0) {
+		return InputFrame{}, ErrInvalidValue
+	}
 	return InputFrame{
 		Seq:          binary.BigEndian.Uint32(buf[1:5]),
-		Mask:         buf[5],
-		AimYaw:       math.Float32frombits(binary.BigEndian.Uint32(buf[6:10])),
+		Mask:         buf[5] & 0x3F,
+		AimYaw:       aimYaw,
 		ClientTimeMs: binary.BigEndian.Uint32(buf[10:14]),
 	}, nil
 }
@@ -113,9 +118,29 @@ func EncodeInput(dst []byte, in InputFrame) []byte {
 	}
 	dst[0] = MsgInput
 	binary.BigEndian.PutUint32(dst[1:5], in.Seq)
-	dst[5] = in.Mask
+	dst[5] = in.Mask & 0x3F
 	binary.BigEndian.PutUint32(dst[6:10], math.Float32bits(in.AimYaw))
 	binary.BigEndian.PutUint32(dst[10:14], in.ClientTimeMs)
+	return dst
+}
+
+func EncodeNetConfig(dst []byte, cfg NetConfig) []byte {
+	if cap(dst) < NetConfigFrameSize {
+		dst = make([]byte, NetConfigFrameSize)
+	} else {
+		dst = dst[:NetConfigFrameSize]
+	}
+	dst[0] = MsgNetConfig
+	binary.BigEndian.PutUint16(dst[1:3], cfg.LatencyMs)
+	binary.BigEndian.PutUint16(dst[3:5], cfg.JitterMs)
+	dst[5] = cfg.LossPct
+	dst[6] = cfg.SnapshotHz
+	dst[7] = cfg.BotCount
+	var flags uint8
+	if cfg.LagComp {
+		flags |= NetFlagLagComp
+	}
+	dst[8] = flags
 	return dst
 }
 
@@ -168,6 +193,23 @@ func EncodeWelcome(w WelcomeFrame) []byte {
 	binary.BigEndian.PutUint32(buf[9:13], w.ServerTick)
 	binary.BigEndian.PutUint16(buf[13:15], w.RoomPeers)
 	return buf
+}
+
+func DecodeWelcome(buf []byte) (WelcomeFrame, error) {
+	if len(buf) < WelcomeFrameSize {
+		return WelcomeFrame{}, ErrShortFrame
+	}
+	if buf[0] != MsgWelcome {
+		return WelcomeFrame{}, ErrUnknownType
+	}
+	return WelcomeFrame{
+		PlayerID:   binary.BigEndian.Uint16(buf[1:3]),
+		SimHz:      buf[3],
+		SnapshotHz: buf[4],
+		ArenaHalf:  math.Float32frombits(binary.BigEndian.Uint32(buf[5:9])),
+		ServerTick: binary.BigEndian.Uint32(buf[9:13]),
+		RoomPeers:  binary.BigEndian.Uint16(buf[13:15]),
+	}, nil
 }
 
 func quantizeYaw(yaw float32) uint16 {
@@ -234,4 +276,56 @@ func EncodeSnapshot(dst []byte, s SnapshotFrame) []byte {
 		off += PulseRecordSize
 	}
 	return dst
+}
+
+func DecodeSnapshot(buf []byte) (SnapshotFrame, error) {
+	if len(buf) < SnapshotHeaderSize {
+		return SnapshotFrame{}, ErrShortFrame
+	}
+	if buf[0] != MsgSnapshot {
+		return SnapshotFrame{}, ErrUnknownType
+	}
+	nEnt := int(buf[15])
+	nPul := int(buf[16])
+	want := SnapshotHeaderSize + nEnt*EntityRecordSize + nPul*PulseRecordSize
+	if len(buf) < want {
+		return SnapshotFrame{}, ErrShortFrame
+	}
+	s := SnapshotFrame{
+		ServerTick:       binary.BigEndian.Uint32(buf[1:5]),
+		AckSeq:           binary.BigEndian.Uint32(buf[5:9]),
+		EchoClientTimeMs: binary.BigEndian.Uint32(buf[9:13]),
+		ServerStepUs:     binary.BigEndian.Uint16(buf[13:15]),
+		Entities:         make([]EntityState, nEnt),
+		Pulses:           make([]PulseState, nPul),
+	}
+	off := SnapshotHeaderSize
+	for i := 0; i < nEnt; i++ {
+		s.Entities[i] = EntityState{
+			ID:         binary.BigEndian.Uint16(buf[off : off+2]),
+			Flags:      buf[off+2],
+			Score:      buf[off+3],
+			HP:         buf[off+4],
+			ColorIdx:   buf[off+5],
+			X:          math.Float32frombits(binary.BigEndian.Uint32(buf[off+6 : off+10])),
+			Z:          math.Float32frombits(binary.BigEndian.Uint32(buf[off+10 : off+14])),
+			VX:         math.Float32frombits(binary.BigEndian.Uint32(buf[off+14 : off+18])),
+			VZ:         math.Float32frombits(binary.BigEndian.Uint32(buf[off+18 : off+22])),
+			Yaw:        math.Float32frombits(binary.BigEndian.Uint32(buf[off+22 : off+26])),
+			BoostCD:    math.Float32frombits(binary.BigEndian.Uint32(buf[off+26 : off+30])),
+			BoostTimer: math.Float32frombits(binary.BigEndian.Uint32(buf[off+30 : off+34])),
+		}
+		off += EntityRecordSize
+	}
+	for i := 0; i < nPul; i++ {
+		s.Pulses[i] = PulseState{
+			ID:      binary.BigEndian.Uint16(buf[off : off+2]),
+			OwnerID: binary.BigEndian.Uint16(buf[off+2 : off+4]),
+			X:       math.Float32frombits(binary.BigEndian.Uint32(buf[off+4 : off+8])),
+			Z:       math.Float32frombits(binary.BigEndian.Uint32(buf[off+8 : off+12])),
+			Yaw:     float32(float64(binary.BigEndian.Uint16(buf[off+12:off+14])) / 65535.0 * (2 * math.Pi)),
+		}
+		off += PulseRecordSize
+	}
+	return s, nil
 }

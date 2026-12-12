@@ -3,11 +3,11 @@ package sim
 import "math"
 
 const (
-	ArenaHalf     float32 = 24.0
-	CraftRadius   float32 = 0.85
-	PillarRadius  float32 = 2.2
-	DT            float32 = 1.0 / 60.0
-	SimHz                 = 60
+	ArenaHalf    float32 = 24.0
+	CraftRadius  float32 = 0.85
+	PillarRadius float32 = 2.2
+	DT           float32 = 1.0 / 60.0
+	SimHz                = 60
 
 	accel         float32 = 42.0
 	boostImpulse  float32 = 22.0

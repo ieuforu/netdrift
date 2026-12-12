@@ -6,6 +6,7 @@ import {
   INPUT_FRAME_SIZE,
   MSG_SNAPSHOT,
   MSG_WELCOME,
+  SNAPSHOT_HEADER_SIZE,
   type EntityState,
   type NetConfig,
   type PulseState,
@@ -79,6 +80,10 @@ function lerpAngle(a: number, b: number, t: number): number {
   return a + diff * t
 }
 
+function isTickOlderOrEqual(tick: number, ref: number): boolean {
+  return tick === ref || ((tick - ref) | 0) < 0
+}
+
 export class NetcodeEngine {
   readonly sim: WasmSim
   readonly room: string
@@ -105,6 +110,8 @@ export class NetcodeEngine {
   private destroyed = false
   private playerId = 0
   private lastRttAckSeq = 0
+  private lastServerTick = 0
+  private hasSnapshot = false
   private nextSeq = 1
   private simAccumulator = 0
   private pending: PendingInput[] = []
@@ -204,13 +211,16 @@ export class NetcodeEngine {
 
   private handleMessage(buf: ArrayBuffer, now: number): void {
     if (buf.byteLength === 0) return
-    const type = new DataView(buf).getUint8(0)
+    const view = new DataView(buf)
+    const type = view.getUint8(0)
     this.rxBytesWindow += buf.byteLength
 
     if (type === MSG_WELCOME) {
       const welcome = decodeWelcome(buf)
       this.playerId = welcome.playerId
       this.lastRttAckSeq = 0
+      this.lastServerTick = 0
+      this.hasSnapshot = false
       this.telemetry.playerId = welcome.playerId
       this.telemetry.peerCount = welcome.roomPeers
       this.pending.length = 0
@@ -220,7 +230,14 @@ export class NetcodeEngine {
     }
 
     if (type === MSG_SNAPSHOT) {
+      if (buf.byteLength < SNAPSHOT_HEADER_SIZE) return
+      const serverTick = view.getUint32(1, false)
+      if (this.hasSnapshot && isTickOlderOrEqual(serverTick, this.lastServerTick)) {
+        return
+      }
       const snap = decodeSnapshot(buf, now)
+      this.hasSnapshot = true
+      this.lastServerTick = snap.serverTick
       this.snapCountWindow++
       this.telemetry.lastPacketBytes = snap.byteLength
       this.telemetry.serverStepUs = snap.serverStepUs

@@ -13,7 +13,12 @@ import (
 )
 
 const (
-	maxInputsPerTick = 8
+	maxBots          = 6
+	maxCraftsPerRoom = 24
+	maxHumansPerRoom = maxCraftsPerRoom - maxBots // 18
+	maxStepCredits   = 4
+	maxPendingInputs = 64
+	defaultEmptyTTL  = 15 * time.Second
 	historySize      = 128
 	playerMaxHP      = 5
 	botMaxHP         = 3
@@ -25,6 +30,10 @@ const (
 	maxPulses        = 64
 	botBaseID        = 1000
 )
+
+func isSeqOlderOrEqual(seq, ref uint32) bool {
+	return seq == ref || int32(seq-ref) < 0
+}
 
 var spawnCorners = [6][2]float32{
 	{0.0, 14.5},
@@ -78,15 +87,17 @@ type historyTick struct {
 }
 
 type Client struct {
-	ID       uint16
-	Room     *Room
-	InPipe   *netem.Pipe
-	OutPipe  *netem.Pipe
-	cancel   context.CancelFunc
+	ID      uint16
+	Room    *Room
+	InPipe  *netem.Pipe
+	OutPipe *netem.Pipe
+	cancel  context.CancelFunc
 
 	mu             sync.Mutex
 	pendingInputs  []protocol.InputFrame
 	ackSeq         uint32
+	hasSeq         bool
+	stepCredits    int
 	lastClientTime uint32
 	ticksSinceIn   uint32
 	snapshotEvery  uint32
@@ -96,7 +107,11 @@ type Client struct {
 
 func (c *Client) PushInput(in protocol.InputFrame) {
 	c.mu.Lock()
-	if len(c.pendingInputs) < 64 {
+	if c.hasSeq && isSeqOlderOrEqual(in.Seq, c.ackSeq) {
+		c.mu.Unlock()
+		return
+	}
+	if len(c.pendingInputs) < maxPendingInputs {
 		c.pendingInputs = append(c.pendingInputs, in)
 	}
 	c.mu.Unlock()
@@ -113,7 +128,11 @@ func (c *Client) ApplyNetConfig(cfg protocol.NetConfig) {
 	c.InPipe.SetConfig(pipeCfg)
 	c.OutPipe.SetConfig(pipeCfg)
 
-	every := uint32(sim.SimHz) / uint32(cfg.SnapshotHz)
+	hz := uint32(cfg.SnapshotHz)
+	if hz == 0 {
+		hz = sim.SimHz
+	}
+	every := uint32(sim.SimHz) / hz
 	if every < 1 {
 		every = 1
 	}
@@ -128,11 +147,13 @@ func (c *Client) ApplyNetConfig(cfg protocol.NetConfig) {
 type Room struct {
 	name       string
 	defaultBot int
+	emptyTTL   time.Duration
 	ctx        context.Context
 	cancel     context.CancelFunc
-	onEmpty    func(name string)
+	onEmpty    func(dead *Room)
 
 	mu           sync.Mutex
+	closed       bool
 	clients      map[uint16]*Client
 	crafts       map[uint16]*craft
 	pulses       []pulse
@@ -148,10 +169,30 @@ type Room struct {
 }
 
 func NewRoom(parent context.Context, name string, defaultBots int, onEmpty func(string)) *Room {
+	var cb func(*Room)
+	if onEmpty != nil {
+		cb = func(r *Room) {
+			onEmpty(r.name)
+		}
+	}
+	return newRoomWithTTL(parent, name, defaultBots, defaultEmptyTTL, cb)
+}
+
+func newRoomWithTTL(parent context.Context, name string, defaultBots int, emptyTTL time.Duration, onEmpty func(*Room)) *Room {
+	if defaultBots < 0 {
+		defaultBots = 0
+	}
+	if defaultBots > maxBots {
+		defaultBots = maxBots
+	}
+	if emptyTTL <= 0 {
+		emptyTTL = defaultEmptyTTL
+	}
 	ctx, cancel := context.WithCancel(parent)
 	r := &Room{
 		name:         name,
 		defaultBot:   defaultBots,
+		emptyTTL:     emptyTTL,
 		ctx:          ctx,
 		cancel:       cancel,
 		onEmpty:      onEmpty,
@@ -160,6 +201,7 @@ func NewRoom(parent context.Context, name string, defaultBots int, onEmpty func(
 		nextPlayerID: 1,
 		nextPulseID:  1,
 		targetBots:   defaultBots,
+		emptySince:   time.Now(),
 		snapBuf:      make([]byte, 0, 2048),
 		entBuf:       make([]protocol.EntityState, 0, 16),
 		pulBuf:       make([]protocol.PulseState, 0, 64),
@@ -169,16 +211,46 @@ func NewRoom(parent context.Context, name string, defaultBots int, onEmpty func(
 	return r
 }
 
-func (r *Room) Join(parent context.Context) (*Client, protocol.WelcomeFrame) {
-	cctx, cancel := context.WithCancel(parent)
+func (r *Room) allocPlayerIDLocked() (uint16, bool) {
+	const maxHumanID = botBaseID - 1
+	start := r.nextPlayerID
+	if start < 1 || start > maxHumanID {
+		start = 1
+	}
+	id := start
+	for i := 0; i < maxHumanID; i++ {
+		_, usedClient := r.clients[id]
+		_, usedCraft := r.crafts[id]
+		next := id + 1
+		if next > maxHumanID {
+			next = 1
+		}
+		if !usedClient && !usedCraft {
+			r.nextPlayerID = next
+			return id, true
+		}
+		id = next
+	}
+	return 0, false
+}
+
+func (r *Room) Join(parent context.Context) (*Client, protocol.WelcomeFrame, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	id := r.nextPlayerID
-	r.nextPlayerID++
-	if r.nextPlayerID >= botBaseID {
-		r.nextPlayerID = 1
+	if r.closed || r.ctx.Err() != nil {
+		r.closed = true
+		return nil, protocol.WelcomeFrame{}, ErrRoomClosed
 	}
+	if len(r.clients) >= maxHumansPerRoom {
+		return nil, protocol.WelcomeFrame{}, ErrRoomFull
+	}
+	id, ok := r.allocPlayerIDLocked()
+	if !ok {
+		return nil, protocol.WelcomeFrame{}, ErrRoomFull
+	}
+
+	cctx, cancel := context.WithCancel(parent)
 
 	spawn := spawnCorners[int(id-1)%len(spawnCorners)]
 	colorIdx := uint8((id - 1) % 6)
@@ -205,6 +277,7 @@ func (r *Room) Join(parent context.Context) (*Client, protocol.WelcomeFrame) {
 		InPipe:        netem.NewPipe(cctx, 128, 256),
 		OutPipe:       netem.NewPipe(cctx, 128, 256),
 		cancel:        cancel,
+		stepCredits:   1,
 		snapshotEvery: 1,
 		lagComp:       true,
 	}
@@ -219,7 +292,7 @@ func (r *Room) Join(parent context.Context) (*Client, protocol.WelcomeFrame) {
 		ServerTick: r.tick,
 		RoomPeers:  uint16(len(r.clients)),
 	}
-	return client, welcome
+	return client, welcome, nil
 }
 
 func (r *Room) Leave(clientID uint16) {
@@ -239,8 +312,8 @@ func (r *Room) SetBotCount(n int) {
 	if n < 0 {
 		n = 0
 	}
-	if n > 6 {
-		n = 6
+	if n > maxBots {
+		n = maxBots
 	}
 	r.mu.Lock()
 	r.targetBots = n
@@ -254,12 +327,28 @@ func (r *Room) HumanCount() int {
 	return len(r.clients)
 }
 
+func (r *Room) IsClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
 func (r *Room) Close() {
+	r.mu.Lock()
+	wasClosed := r.closed
+	r.closed = true
+	for _, c := range r.clients {
+		c.cancel()
+	}
+	r.mu.Unlock()
 	r.cancel()
+	if !wasClosed && r.onEmpty != nil {
+		go r.onEmpty(r)
+	}
 }
 
 func (r *Room) syncBotsLocked() {
-	for i := 0; i < 6; i++ {
+	for i := 0; i < maxBots; i++ {
 		id := uint16(botBaseID + i)
 		_, exists := r.crafts[id]
 		if i < r.targetBots && !exists {
@@ -294,6 +383,18 @@ func (r *Room) syncBotsLocked() {
 func (r *Room) run() {
 	ticker := time.NewTicker(time.Second / sim.SimHz)
 	defer ticker.Stop()
+	defer func() {
+		r.mu.Lock()
+		wasClosed := r.closed
+		r.closed = true
+		for _, c := range r.clients {
+			c.cancel()
+		}
+		r.mu.Unlock()
+		if !wasClosed && r.onEmpty != nil {
+			r.onEmpty(r)
+		}
+	}()
 
 	for {
 		select {
@@ -313,17 +414,22 @@ func (r *Room) step() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if len(r.clients) == 0 && !r.emptySince.IsZero() && time.Since(r.emptySince) > 15*time.Second {
+	if r.closed {
+		return true
+	}
+
+	if len(r.clients) == 0 && !r.emptySince.IsZero() && time.Since(r.emptySince) > r.emptyTTL {
+		r.closed = true
 		r.cancel()
 		if r.onEmpty != nil {
-			go r.onEmpty(r.name)
+			go r.onEmpty(r)
 		}
 		return true
 	}
 
 	r.tick++
 
-	// 1. Step human players based on queued inputs (1:1 per seq so client prediction matches server).
+	// 1. Step human players based on queued inputs (1:1 per seq, bounded by 60Hz time credits).
 	for id, client := range r.clients {
 		cr, ok := r.crafts[id]
 		if !ok {
@@ -342,6 +448,20 @@ func (r *Room) step() bool {
 			cr.spawnShield--
 		}
 		if cr.respawn > 0 {
+			client.mu.Lock()
+			for _, in := range client.pendingInputs {
+				if client.hasSeq && isSeqOlderOrEqual(in.Seq, client.ackSeq) {
+					continue
+				}
+				client.ackSeq = in.Seq
+				client.hasSeq = true
+				client.lastClientTime = in.ClientTimeMs
+			}
+			client.pendingInputs = client.pendingInputs[:0]
+			client.ticksSinceIn = 0
+			client.stepCredits = 1
+			client.mu.Unlock()
+
 			cr.respawn--
 			if cr.respawn == 0 {
 				r.respawnCraftLocked(cr)
@@ -350,17 +470,37 @@ func (r *Room) step() bool {
 		}
 
 		client.mu.Lock()
-		n := len(client.pendingInputs)
-		if n > maxInputsPerTick {
-			n = maxInputsPerTick
+		var batch [maxStepCredits]protocol.InputFrame
+		n := 0
+		readIdx := 0
+		for readIdx < len(client.pendingInputs) {
+			in := client.pendingInputs[readIdx]
+			readIdx++
+			if client.hasSeq && isSeqOlderOrEqual(in.Seq, client.ackSeq) {
+				continue
+			}
+			if client.stepCredits <= 0 {
+				readIdx--
+				break
+			}
+			client.ackSeq = in.Seq
+			client.hasSeq = true
+			client.lastClientTime = in.ClientTimeMs
+			client.stepCredits--
+			batch[n] = in
+			n++
 		}
-		var batch [maxInputsPerTick]protocol.InputFrame
-		copy(batch[:n], client.pendingInputs[:n])
+		if readIdx > 0 {
+			remaining := copy(client.pendingInputs, client.pendingInputs[readIdx:])
+			client.pendingInputs = client.pendingInputs[:remaining]
+		}
 		if n > 0 {
-			client.pendingInputs = client.pendingInputs[n:]
 			client.ticksSinceIn = 0
 		} else {
 			client.ticksSinceIn++
+		}
+		if client.stepCredits < maxStepCredits {
+			client.stepCredits++
 		}
 		lagComp := client.lagComp
 		rttMs := client.rttMs
@@ -381,12 +521,6 @@ func (r *Room) step() bool {
 					r.spawnPulseLocked(cr, lagComp, rttMs)
 					cr.fireCD = sim.FireCooldown
 				}
-				client.mu.Lock()
-				if in.Seq > client.ackSeq {
-					client.ackSeq = in.Seq
-				}
-				client.lastClientTime = in.ClientTimeMs
-				client.mu.Unlock()
 			}
 		} else if ticksIdle > 3 {
 			// Coast smoothly when packets are lost or client is silent.
